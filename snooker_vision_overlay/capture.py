@@ -16,6 +16,7 @@ class WindowInfo:
     title: str
     rect: Rect
     foreground: bool
+    inherited_title: bool = False
 
 
 def list_windows():
@@ -29,7 +30,8 @@ def list_windows():
         if win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid():
             return
         title = win32gui.GetWindowText(hwnd)
-        if not title:
+        inherited_title = not title
+        if inherited_title:
             # QQ's actual table is an untitled owned dialog. Its launcher has
             # the caption but an invalid client area. Match the owner's caption
             # while capturing/tracking the dialog's own physical client area.
@@ -51,7 +53,7 @@ def list_windows():
             x, y = win32gui.ClientToScreen(hwnd, (left, top))
             if right > left and bottom > top:
                 found.append(WindowInfo(hwnd, title, Rect(x, y, right-left, bottom-top),
-                                        win32gui.GetForegroundWindow() == hwnd))
+                                        win32gui.GetForegroundWindow() == hwnd, inherited_title))
         except Exception:
             log.debug("Window disappeared during enumeration", exc_info=True)
     def visit(hwnd, unused):
@@ -72,7 +74,11 @@ class WindowTracker:
         self.generation = 0
         self._was_missing = False
         self._has_selected = False
-        self._was_unfocused = False
+
+    def reset(self):
+        self.mark_lost()
+        self.hwnd = None
+        self.status = "No matching game window"
 
     def mark_lost(self):
         """Force the next matching window to start a new lifecycle."""
@@ -88,34 +94,26 @@ class WindowTracker:
         current_exists = bool(self.hwnd and win32gui.IsWindow(self.hwnd))
         current_match = next((w for w in matches if w.hwnd == self.hwnd), None) if current_exists else None
 
-        # A selected minimized table must not jump to its launcher. Do this
-        # before foreground replacement; the table may be temporarily absent
-        # from EnumWindows while it is being restored.
-        if current_exists and current_match is None and win32gui.IsIconic(self.hwnd):
+        focused = [w for w in matches if w.foreground]
+        # Keep a minimized table selected unless a new foreground dialog
+        # inherits the game's title. A titled lobby alone cannot take over.
+        owned_replacement = len(focused) == 1 and focused[0].inherited_title
+        if (current_exists and current_match is None and not owned_replacement
+                and win32gui.IsIconic(self.hwnd)):
             self._was_missing = True
             self.status = "Target is minimized"
             return None
-
-        focused = [w for w in matches if w.foreground]
         if current_match:
-            if self._was_missing:
-                if self._has_selected:
-                    self.generation += 1
-                self._was_missing = False
-                self.status = "Ready" if current_match.foreground else "Target is unfocused"
-                return current_match
-            # QQ can keep a same-title launcher alive while a newly opened
-            # table gets a different HWND. The sole foreground candidate is
-            # the only safe replacement for a non-minimized cached window.
-            if (not win32gui.IsIconic(self.hwnd) and len(focused) == 1 and
-                    focused[0].hwnd != self.hwnd):
-                self.hwnd = focused[0].hwnd
+            # A reopened table can share the launcher's title. Rebind to the
+            # foreground table even if the previous frame marked the launcher lost.
+            replacement = len(focused) == 1 and focused[0].hwnd != self.hwnd
+            if replacement or self._was_missing:
                 self.generation += 1
                 self._was_missing = False
-                self.status = "Ready"
-                return focused[0]
-            self.status = "Ready" if current_match.foreground else "Target is unfocused"
-            return current_match
+            selected = focused[0] if replacement else current_match
+            self.hwnd = selected.hwnd
+            self.status = "Ready" if selected.foreground else "Target is unfocused"
+            return selected
 
         # The previous HWND is gone or no longer a valid match. A later
         # selection starts a new lifecycle even if Windows recycles the same

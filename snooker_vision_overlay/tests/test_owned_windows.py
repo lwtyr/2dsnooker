@@ -82,7 +82,8 @@ def test_same_process_caption_preserves_table_identity_geometry_and_focus(
     api = mock_windows(windows, foreground=foreground, enumerated=[30, 10])
 
     assert api.capture.list_windows() == [
-        api.capture.WindowInfo(10, QQ_TITLE, Rect(-1197, 85, 1024, 738), foreground == 10),
+        api.capture.WindowInfo(10, QQ_TITLE, Rect(-1197, 85, 1024, 738), foreground == 10,
+                               inherited_title=True),
     ]
     assert call(10, 4) in api.gui.GetWindow.call_args_list
     if through_untitled_owner:

@@ -35,7 +35,6 @@ class VisionWorker(QThread):
         self._reset = threading.Event()
         self._mode_lock = threading.Lock()
         self._mode = "mouse"
-        self.target_hwnd = None
         # DXcam owns process-wide COM device objects. Discover them on the GUI
         # thread so their finalizers do not outlive a temporary worker apartment.
         if config["window"]["capture_backend"] != "mss":
@@ -85,23 +84,33 @@ class VisionWorker(QThread):
             while not self._stop.is_set():
                 started = time.perf_counter()
                 try:
+                    if self._reset.is_set():
+                        self._reset.clear()
+                        tracker.reset()
+                        self.mailbox.publish(FrameState(status="Waiting for game window"))
+                        last_identity = None
+                        previous = None
                     info = tracker.poll()
-                    self.target_hwnd = info.hwnd if info else None
                     if info is None or (self.config["window"]["require_foreground"] and not info.foreground):
                         reason = (getattr(tracker, "status", "No matching game window") if info is None else "Target is unfocused")
                         self.mailbox.publish(FrameState(status=f"Target missing: {reason}"))
                         pipeline.reset()
+                        last_identity = None
                         previous = None
                         self._stop.wait(.15)
                         continue
                     identity = (info.hwnd, info.rect.w, info.rect.h, getattr(tracker, "generation", 0))
-                    if identity != last_identity or self._reset.is_set():
+                    if identity != last_identity:
+                        if last_identity is not None:
+                            self.mailbox.publish(FrameState(status="Waiting for game window"))
                         pipeline.reset()
-                        self._reset.clear()
                         last_identity = identity
+                        previous = None
                     frame = capturer.grab(info.rect)
                     if frame is None:
                         self.mailbox.publish(FrameState(status="No fresh capture"))
+                        last_identity = None
+                        previous = None
                         self._stop.wait(interval)
                         continue
                     cursor = win32api.GetCursorPos()
@@ -123,7 +132,7 @@ class VisionWorker(QThread):
                                        fps=1/(finished-previous) if previous else 0,
                                        latency_ms=(finished-started)*1000, status=result.status,
                                        backend=capturer.backend, captured_at=started,
-                                       active=bool(unchanged and focused and result.table))
+                                       active=bool(unchanged and focused and result.table), hwnd=info.hwnd)
                     self.mailbox.publish(state)
                     previous = finished
                     error_count = 0

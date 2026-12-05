@@ -345,6 +345,24 @@ def test_tracker_mark_lost_forces_same_handle_reopen_generation(capture_module, 
     assert tracker.generation == 1
 
 
+@pytest.mark.parametrize("minimized", [False, True])
+def test_reopened_owned_table_replaces_cached_lobby(capture_module, config, monkeypatch, minimized):
+    rect = Rect(100, 200, 800, 400)
+    lobby = capture_module.WindowInfo(8, "斯诺克 launcher", rect, False)
+    reopened = capture_module.WindowInfo(9, lobby.title, rect, True, inherited_title=True)
+    windows = Mock(side_effect=[[lobby], [reopened] if minimized else [lobby, reopened]])
+    monkeypatch.setattr(capture_module, "list_windows", windows)
+    stub_module(monkeypatch, "win32gui", IsWindow=Mock(return_value=True),
+                IsIconic=Mock(return_value=minimized))
+    tracker = capture_module.WindowTracker(config)
+    assert tracker.poll() is lobby
+    tracker.mark_lost()
+    assert tracker.poll() is reopened
+    assert tracker.hwnd == reopened.hwnd
+    assert tracker.status == "Ready"
+    assert tracker.generation == 1
+
+
 def test_ambiguous_unfocused_targets_are_not_arbitrarily_selected(capture_module, config, monkeypatch):
     windows = [capture_module.WindowInfo(i, "斯诺克", Rect(0, 0, 800, 400), False) for i in (7, 8)]
     stub_module(monkeypatch, "win32gui")
@@ -518,6 +536,49 @@ def test_worker_target_loss_replaces_active_state_and_resets_tracking(worker_mod
     pipeline.reset.assert_called_once()
     capture.grab.assert_not_called()
     capture.close.assert_called_once()
+
+
+@pytest.mark.parametrize("transition", ["direct", "missing", "capture-gap", "manual-reset"])
+def test_worker_recovers_with_fresh_frame_after_table_transition(worker_module, config, monkeypatch, transition):
+    rect = Rect(10, 20, 800, 400)
+    old = SimpleNamespace(hwnd=7, rect=rect, foreground=True)
+    new = SimpleNamespace(hwnd=8 if transition in ("direct", "missing") else 7,
+                          rect=rect, foreground=True)
+    windows = [old, None, new] if transition == "missing" else [old, new]
+    frames = [object(), None, object()] if transition == "capture-gap" else [object(), object()]
+    if transition == "capture-gap":
+        windows.insert(1, old)
+    tracker = SimpleNamespace(poll=Mock(side_effect=windows), reset=Mock(), generation=0)
+    monkeypatch.setattr(worker_module, "WindowTracker", lambda _: tracker)
+    table = TableGeometry(Rect(0, 0, 800, 400))
+    first, second = VisionResult(table, status="old"), VisionResult(table, status="new")
+    pipeline = SimpleNamespace(reset=Mock(), process=Mock(side_effect=[first, second]))
+    capturer = SimpleNamespace(grab=Mock(side_effect=frames), close=Mock(), backend="mock")
+    monkeypatch.setattr(worker_module, "VisionPipeline", lambda _: pipeline)
+    monkeypatch.setattr(worker_module, "ScreenCapturer", lambda _: capturer)
+    stub_module(monkeypatch, "win32api", GetCursorPos=Mock(return_value=(100, 100)))
+    stub_module(monkeypatch, "win32gui", GetClientRect=Mock(return_value=(0, 0, 800, 400)),
+                ClientToScreen=Mock(return_value=(10, 20)), IsIconic=Mock(return_value=False),
+                GetForegroundWindow=Mock(side_effect=[old.hwnd, new.hwnd]))
+    states = []
+
+    def publish(state):
+        states.append(state)
+        if state.vision is first and transition == "manual-reset":
+            worker.reset()
+        if state.vision is second or len(states) >= 5:
+            worker.stop()
+
+    worker = worker_module.VisionWorker(config, SimpleNamespace(publish=publish))
+    monkeypatch.setattr(worker._stop, "wait", Mock(return_value=False))
+    worker.run()
+    assert [state.active for state in states] == [True, False, True, False]
+    assert states[0].hwnd == old.hwnd and states[0].vision is first
+    assert states[1].vision is None and states[1].solution is None
+    assert states[2].hwnd == new.hwnd and states[2].vision is second
+    assert pipeline.reset.call_count == (3 if transition == "missing" else 2)
+    assert capturer.grab.call_count == len(frames)
+    assert tracker.reset.call_count == (1 if transition == "manual-reset" else 0)
 
 
 def test_worker_recovers_after_capture_error_and_discards_old_detection(worker_module, config, monkeypatch):

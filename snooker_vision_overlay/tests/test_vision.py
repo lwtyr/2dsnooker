@@ -85,6 +85,29 @@ def test_all_ball_colors_and_glints(config):
         assert found[0].confidence >= .65
 
 
+@pytest.mark.parametrize("center", [(237, 216), (610, 310)])
+def test_green_ball_within_felt_threshold(config, center):
+    config["vision"].update(felt_saturation_tolerance=25, felt_value_tolerance=65)
+    image = scene([((62, 202, 128), *center), ("white", 330, 180), ("red", 490, 230)])
+    result = VisionPipeline(config).process(image, cursor=(700, 260))
+    green = [ball for ball in result.balls if ball.color == BallColor.GREEN]
+    assert len(result.balls) == 3
+    assert len(green) == 1 and near(green[0], center)
+    assert result.cue_ball is not None and result.aim_direction is not None
+
+
+def test_green_markings_do_not_create_a_ball(config):
+    config["vision"].update(felt_saturation_tolerance=25, felt_value_tolerance=65)
+    image = scene([("white", 330, 180)])
+    green = bgr((62, 202, 128))
+    cv2.rectangle(image, (180, 265), (203, 288), green, -1)
+    cv2.line(image, (400, 280), (525, 280), green, 7)
+    cv2.circle(image, (600, 240), 4, green, -1)
+    result = VisionPipeline(config).process(image)
+    assert len(result.balls) == 1
+    assert result.cue_ball is not None
+
+
 def test_contact_rack_separates_fifteen_red_balls(config):
     balls = [("white", 220, 240)]
     for row in range(5):
@@ -172,6 +195,42 @@ def test_motion_suppression_then_settle_without_permanent_freeze(config):
     settled = pipeline.process(moved, (650, 190))
     assert not settled.moving
     assert settled.aim_direction == pytest.approx((1, 0))
+
+
+def test_transient_noncue_detections_do_not_pause_stationary_table(config):
+    pipeline = VisionPipeline(config)
+    balls = [("white", 230, 190), ("red", 500, 250)]
+    cursor = (650, 190)
+    pipeline.process(scene(balls), cursor)
+    extra = pipeline.process(scene(balls + [("yellow", 430, 270)]), cursor)
+    assert len(extra.balls) == 3
+    assert not extra.moving and extra.aim_direction == pytest.approx((1, 0))
+    missing = pipeline.process(scene(balls[:1]), cursor)
+    assert len(missing.balls) == 1
+    assert not missing.moving and missing.aim_direction == pytest.approx((1, 0))
+    assert not pipeline.process(scene(balls), cursor).moving
+
+
+def test_moved_table_geometry_clears_tracking_without_window_resize(config):
+    pipeline = VisionPipeline(config)
+    pipeline.process(scene([("white", 230, 190)]))
+    assert pipeline.process(scene([("white", 350, 190)])).moving
+    recovered = pipeline.process(scene([("white", 320, 190)], table=(140, 65, 700, 350)), (650, 190))
+    assert recovered.table.inner_rect == Rect(142, 67, 696, 346)
+    assert near(recovered.cue_ball, (320, 190))
+    assert not recovered.moving and recovered.aim_direction == pytest.approx((1, 0))
+
+
+def test_combo_strokes_do_not_create_competing_black_balls(config):
+    image = scene([("white", 230, 190), ("black", 630, 255)])
+    # Ball-sized strokes on an oversized score graphic produce distance peaks.
+    cv2.line(image, (380, 200), (465, 200), (0, 0, 0), 24)
+    cv2.line(image, (465, 200), (465, 285), (0, 0, 0), 24)
+    cv2.line(image, (465, 285), (380, 285), (0, 0, 0), 24)
+    result = VisionPipeline(config).process(image, cursor=(650, 190))
+    black = [b for b in result.balls if b.color == BallColor.BLACK]
+    assert len(black) == 1
+    assert near(black[0], (630, 255))
 
 
 def test_continued_motion_restarts_settle_count(config):

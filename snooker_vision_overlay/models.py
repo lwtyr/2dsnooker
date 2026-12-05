@@ -90,3 +90,4 @@ class FrameState:
     backend: str = ""
     captured_at: float = 0.0
     active: bool = False
+    hwnd: int | None = None

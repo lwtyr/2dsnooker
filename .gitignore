@@ -15,6 +15,7 @@ venv/
 out/
 output/
 reference_frames/
+/snooker_vision_overlay/examples/table_switch/
 cf-gru/
 nul
 

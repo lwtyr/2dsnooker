@@ -174,7 +174,7 @@ def run_gui(config, args):
             # Recheck on the GUI tick as well as after analysis.
             import win32gui
             if state.active:
-                hwnd = worker.target_hwnd
+                hwnd = state.hwnd
                 try:
                     expected = state.client_rect
                     actual = win32gui.GetClientRect(hwnd)

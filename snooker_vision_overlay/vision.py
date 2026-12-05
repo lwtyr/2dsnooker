@@ -109,6 +109,10 @@ class VisionPipeline:
         self._cached_rect = None
         self._cached_boundary_mask = None
         self._cache_misses = 0
+        self._tracking_rect = None
+        self._reset_tracks()
+
+    def _reset_tracks(self):
         self._raw_balls = None
         self._motion_anchors = []
         self._filtered_balls = []
@@ -130,11 +134,12 @@ class VisionPipeline:
         rect = self._find_table(hsv)
         if rect is None:
             self.invalidate_detection_cache()
-            self._raw_balls = None
-            self._filtered_balls = []
-            self._moving = False
-            self._stable_frames = 0
+            self._tracking_rect = None
+            self._reset_tracks()
             return VisionResult(None, status="No table detected")
+        if rect != self._tracking_rect:
+            self._reset_tracks()
+            self._tracking_rect = rect
         table = TableGeometry(rect, [
             (float(rect.x), float(rect.y)), (rect.x + rect.w / 2, float(rect.y)),
             (float(rect.right), float(rect.y)), (float(rect.x), float(rect.bottom)),
@@ -457,21 +462,76 @@ class VisionPipeline:
             color, confidence = self._classify(core)
             size_quality = min(1., float(distance[int(y), int(x)]) / radius)
             confidence *= .65 + .2 * size_quality + .15 * coverage
-            # Cue identity is decided exclusively by the neutral-body verifier;
-            # generic foreground peaks can be displaced by rods or neighbors.
+            # Cue identity is decided exclusively by the neutral-body verifier.
             if color == BallColor.CUE:
                 continue
             candidates.append(Ball(float(x + rect.x), float(y + rect.y), radius,
                                    color, float(np.clip(confidence, 0, 1))))
+        if sum(ball.color == BallColor.BLACK for ball in candidates) > 1:
+            # An ordinary table has a single black ball. Check the circular
+            # outline when an animation creates competing dark candidates.
+            candidates = [ball for ball in candidates if ball.color != BallColor.BLACK
+                          or self._is_black_ball(hsv, ball.x - rect.x, ball.y - rect.y, radius)]
         if cue is not None:
             candidates = [ball for ball in candidates if not (
                 ball.color == BallColor.UNKNOWN and math.dist(ball.center, cue.center) < radius * 1.25)]
             candidates.append(cue)
+        if not any(ball.color == BallColor.GREEN for ball in candidates):
+            green = self._recover_green_ball(hsv, rect, radius, candidates)
+            if green is not None:
+                candidates.append(green)
         if self.refine_centers:
             # Refine after proposal selection: neither suppression, identity,
             # confidence nor the independently verified cue can change here.
             candidates = self._refine_object_centers(hsv, candidates, rect, radius)
         return sorted(candidates, key=lambda b: (b.color.value, b.x, b.y))
+
+    def _recover_green_ball(self, hsv, rect, radius, balls):
+        """Find a compact green body whose saturation is close to the felt."""
+        if radius < 5:
+            return None
+        saturation = hsv[:, :, 1]
+        kernel_size = 2 * math.ceil(1.25 * radius) + 1
+        contrast = cv2.morphologyEx(saturation, cv2.MORPH_TOPHAT,
+                                    np.ones((kernel_size, kernel_size), np.uint8))
+        _, seeds = cv2.threshold(contrast, 12, 255, cv2.THRESH_BINARY)
+        seeds = cv2.bitwise_and(seeds, self._mask(hsv, "green"))
+        contours, _ = cv2.findContours(seeds, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best = None
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if not .55 * math.pi * radius ** 2 <= area <= 1.35 * math.pi * radius ** 2:
+                continue
+            perimeter = cv2.arcLength(contour, True)
+            if 4 * math.pi * area < .79 * perimeter ** 2:
+                continue
+            (x, y), fitted_radius = cv2.minEnclosingCircle(contour)
+            if not .78 * radius <= fitted_radius <= 1.2 * radius:
+                continue
+            if area < .73 * math.pi * fitted_radius ** 2:
+                continue
+            center = (x + rect.x, y + rect.y)
+            if any(math.dist(center, ball.center) < radius * 1.35 for ball in balls):
+                continue
+            extent = math.ceil(radius * 1.6)
+            x0, y0 = max(0, int(x) - extent), max(0, int(y) - extent)
+            x1, y1 = min(rect.w, int(x) + extent + 1), min(rect.h, int(y) + extent + 1)
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            distance = np.hypot(xx - x, yy - y)
+            patch = hsv[y0:y1, x0:x1]
+            ring = (distance >= radius * 1.15) & (distance <= radius * 1.55)
+            felt = (self._mask(patch, "table_green") != 0) & ring
+            if not ring.any() or felt.sum() < .7 * ring.sum():
+                continue
+            core = distance <= radius * .6
+            gap = float(np.median(patch[:, :, 1][core])) - float(np.median(patch[:, :, 1][felt]))
+            if gap < 13:
+                continue
+            confidence = min(.9, .65 + gap / 200)
+            candidate = Ball(*center, radius, BallColor.GREEN, confidence)
+            if best is None or candidate.confidence > best.confidence:
+                best = candidate
+        return best
 
     def _refine_object_centers(self, hsv, balls, rect, radius):
         """Measure local body edges; retain the seed whenever evidence is weak.
@@ -601,6 +661,34 @@ class VisionPipeline:
                                ball.radius, ball.color, ball.confidence))
         return result
 
+    def _is_black_ball(self, hsv, x, y, radius):
+        """Check the circular outline when dark UI strokes resemble balls."""
+        height, width = hsv.shape[:2]
+        extent = int(math.ceil(radius * 1.6))
+        x0, x1 = max(0, int(x) - extent), min(width, int(x) + extent + 1)
+        y0, y1 = max(0, int(y) - extent), min(height, int(y) + extent + 1)
+        if x1 - x0 < 2 * extent or y1 - y0 < 2 * extent:
+            return True  # clipped by the ROI edge: keep existing behaviour
+        value = hsv[y0:y1, x0:x1, 2].astype(np.float32)
+        cx, cy = x - x0, y - y0
+        steps = np.arange(0, radius * 1.6, .25)
+        angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+        xs = np.rint(cx + np.cos(angles)[:, None] * steps[None, :]).astype(int)
+        ys = np.rint(cy + np.sin(angles)[:, None] * steps[None, :]).astype(int)
+        valid = (xs >= 0) & (xs < x1 - x0) & (ys >= 0) & (ys < y1 - y0)
+        bright = np.full(xs.shape, False)
+        bright[valid] = value[ys[valid], xs[valid]] > 60
+        has_bright = bright.any(axis=1)
+        first = np.where(has_bright, bright.argmax(axis=1), len(steps) - 1)
+        edge = steps[first] / radius
+        # Compact glossy highlight: several directions brighten well inside
+        # the body (real game: ~0.35–0.55R; synthetic: at the centre).
+        highlight = (has_bright & (edge <= .62)).sum()
+        # Round silhouette: most directions end near the ball radius. A flat
+        # disc (synthetic fixtures, matte balls) relies on this alone.
+        round_edge = ((edge >= .78) & (edge <= 1.25)).sum()
+        return (highlight >= 2 and round_edge >= 10) or round_edge >= 20
+
     def _classify(self, pixels):
         if not len(pixels):
             return BallColor.UNKNOWN, .1
@@ -658,19 +746,30 @@ class VisionPipeline:
                     matches[j] = i
             threshold = float(self.settings.get("motion_threshold_px", 5))
             still_threshold = float(self.settings.get("motion_still_threshold_px", .75))
-            changed = len(matches) != len(previous) or len(matches) != len(raw)
             steps = [math.hypot(raw[j].x - previous[i].x, raw[j].y - previous[i].y)
                      for j, i in matches.items()]
             accumulated = [math.dist(raw[j].center, self._motion_anchors[i])
                            for j, i in matches.items()]
+            # A ball that moved further than the matching gate shows up as one
+            # unmatched old detection and one unmatched new detection of the
+            # same colour: that is fast motion. A lone extra or missing
+            # detection (combo text, aim-guide dots, a flickering track) has
+            # unmatched detections on one side only and is not motion, so a
+            # single spurious frame can no longer keep the trajectory paused.
+            unmatched_old = {ball.color for i, ball in enumerate(previous) if i not in used_old}
+            unmatched_new = {ball.color for j, ball in enumerate(raw) if j not in matches}
+            jumped = bool(unmatched_old & unmatched_new)
+            cue_changed = (BallColor.CUE in unmatched_old) or (BallColor.CUE in unmatched_new)
             if self._moving:
-                if changed or any(step > still_threshold for step in steps):
+                # While moving, only the frame-to-frame step decides whether
+                # the ball has stopped; the anchor offset is the onset test.
+                if jumped or cue_changed or not matches or any(step > still_threshold for step in steps):
                     self._stable_frames = 0
                 else:
                     self._stable_frames += 1
                     if self._stable_frames >= max(1, int(self.settings.get("motion_settle_frames", 3))):
                         self._moving = False
-            elif changed or any(delta > threshold for delta in accumulated):
+            elif jumped or cue_changed or any(delta > threshold for delta in accumulated):
                 self._moving = True
                 self._stable_frames = 0
         anchors = [self._motion_anchors[matches[j]] if j in matches else ball.center
