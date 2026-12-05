@@ -1,0 +1,11 @@
+# 运行依赖（无头环境用 opencv-python-headless，Windows 桌面用 opencv-python 亦可）
+numpy>=1.26
+opencv-python-headless>=4.9
+
+# 实时抓屏（Windows 推荐）；Pillow 走 ImageGrab 作为备选
+# 在 WSL/Linux 下跑无头分析不需要这两项
+mss>=9.0; platform_system == "Windows"
+Pillow>=10.0; platform_system == "Windows"
+
+# 测试
+pytest>=8.0

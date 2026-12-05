@@ -1,0 +1,110 @@
+window:
+  title_keywords:
+  - 斯诺克
+  - 桌球
+  title: null
+  target_fps: 45
+  capture_backend: auto
+  require_foreground: true
+  hide_when_moving: true
+  max_frame_age_ms: 200
+vision:
+  ball_radius_px: 13.7
+  reference_table_width_px: 1000
+  auto_scale_radius: true
+  table_rect: null
+  table_margin_px:
+  - 2
+  - 2
+  - 2
+  - 2
+  table_min_area_ratio: 0.15
+  jitter_deadzone_px: 0.35
+  jitter_smoothing_px: 3.0
+  jitter_alpha: 0.6
+  motion_threshold_px: 5.0
+  motion_still_threshold_px: 0.75
+  motion_settle_frames: 3
+  table_cache_frames: 3
+  felt_hue_tolerance: 10
+  felt_saturation_tolerance: 25
+  felt_value_tolerance: 65
+  hsv_ranges:
+    table_green:
+    - - 35
+      - 60
+      - 35
+    - - 90
+      - 255
+      - 245
+    cue_white:
+    - - 0
+      - 0
+      - 185
+    - - 179
+      - 65
+      - 255
+    red:
+    - - - 0
+        - 110
+        - 65
+      - - 7
+        - 255
+        - 255
+    - - - 170
+        - 110
+        - 65
+      - - 179
+        - 255
+        - 255
+    yellow:
+    - - 20
+      - 110
+      - 90
+    - - 34
+      - 255
+      - 255
+    green:
+    - - 35
+      - 90
+      - 45
+    - - 85
+      - 255
+      - 255
+    brown:
+    - - 8
+      - 90
+      - 35
+    - - 22
+      - 255
+      - 180
+    blue:
+    - - 95
+      - 90
+      - 50
+    - - 130
+      - 255
+      - 255
+    pink:
+    - - 140
+      - 55
+      - 100
+    - - 169
+      - 255
+      - 255
+    black:
+    - - 0
+      - 0
+      - 0
+    - - 179
+      - 255
+      - 55
+physics:
+  max_bounces: 2
+  pocket_hit_tolerance_px: 18.0
+  deflection_line_length: 120.0
+overlay:
+  show_debug_info: false
+  line_width: 1.8
+  opacity: 0.85
+  show_hud: false

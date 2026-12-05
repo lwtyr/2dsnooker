@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Editor / tool state
+.zcode/
+.vscode/
+.idea/
+
+# Local captures, diagnostics and generated output (may contain real game frames)
+out/
+output/
+reference_frames/
+cf-gru/
+nul
+
+# Unrelated local files
+index.html
+pelican*.html
+short-term-*/
