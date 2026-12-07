@@ -10,7 +10,7 @@ from .dpi import initialize_dpi
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, default=3)
-    parser.add_argument("--backend", choices=("mss", "auto", "dxcam"), default="mss")
+    parser.add_argument("--backend", choices=("gdi", "mss", "auto", "dxcam"), default="gdi")
     parser.add_argument("--output", type=Path, default=Path("out/overlay/native_smoke.json"))
     args = parser.parse_args()
     initialize_dpi()
@@ -38,11 +38,12 @@ def main():
             painter.end()
 
     base = Surface()
-    base.setWindowTitle("Snooker Vision Smoke Surface")
+    base.setWindowTitle("Smoke Surface")
     base.resize(800, 450)
     base.show()
     overlay = OverlayWindow(load_config())
-    report = {"capture_excluded": overlay.capture_excluded}
+    report = {"capture_excluded": overlay.capture_excluded,
+              "capture_exclusion_deferred": getattr(overlay, "_exclusion_pending", False)}
     capturer = ScreenCapturer(args.backend)
     before = None
 
@@ -83,8 +84,12 @@ def main():
         report["capture_difference_mean"] = float(difference.mean())
         report["capture_pixels_changed_ratio"] = float(np.any(difference > 8, axis=2).mean())
         report["capture_exclusion_observed"] = report["capture_pixels_changed_ratio"] < .001
+        # A zero diff only means exclusion works if the layer actually drew.
+        report["overlay_paints"] = int(getattr(overlay, "paints", 0))
+        report["overlay_painted"] = report["overlay_paints"] > 0
         checks = ("capture_excluded", "shown", "physical_alignment", "layered", "transparent_input",
-                  "no_activate", "overlay_did_not_take_focus", "hit_test_passes_through", "capture_exclusion_observed")
+                  "no_activate", "overlay_did_not_take_focus", "hit_test_passes_through",
+                  "capture_exclusion_observed", "overlay_painted")
         report["passed"] = all(report[k] for k in checks)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")

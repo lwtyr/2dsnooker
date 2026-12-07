@@ -1,7 +1,9 @@
 """Window tracking and worker-owned capture. All regions are physical screen pixels."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import os
+import sys
+import time
 
 import numpy as np
 
@@ -66,6 +68,34 @@ def list_windows():
     return found
 
 
+def _is_window(gui, hwnd):
+    probe = getattr(gui, "IsWindow", None)
+    return True if probe is None else bool(probe(hwnd))
+
+
+def _foreground(gui):
+    getter = getattr(gui, "GetForegroundWindow", None)
+    return getter() if getter is not None else None
+
+
+def _relabel(info, foreground):
+    """Copy a window record with a freshly observed foreground flag.
+
+    ``foreground is None`` means the caller could not observe focus, so the
+    record keeps the value captured during enumeration.
+    """
+    if foreground is None:
+        return info
+    is_foreground = getattr(info, "hwnd", None) == foreground
+    if isinstance(info, WindowInfo):
+        return replace(info, foreground=is_foreground)
+    try:
+        info.foreground = is_foreground
+    except AttributeError:  # pragma: no cover - immutable foreign record
+        pass
+    return info
+
+
 class WindowTracker:
     def __init__(self, config):
         self.config = config["window"]
@@ -74,6 +104,12 @@ class WindowTracker:
         self.generation = 0
         self._was_missing = False
         self._has_selected = False
+        # Re-enumerating every frame puts a full EnumWindows sweep on the
+        # 45 Hz path; the cache keeps that sweep off the steady-state loop.
+        # 0 disables the cache (used by the unit tests).
+        self._scan_interval = max(0.0, float(self.config.get("window_scan_interval_ms", 0))) / 1000.0
+        self._scanned = None
+        self._scanned_at = 0.0
 
     def reset(self):
         self.mark_lost()
@@ -84,10 +120,26 @@ class WindowTracker:
         """Force the next matching window to start a new lifecycle."""
         if self.hwnd:
             self._was_missing = True
+        self._scanned = None
+
+    def _scan(self, gui):
+        """Cached enumeration with a per-call foreground relabel.
+
+        Liveness of the selected handle stays in ``poll`` so the per-frame cost
+        is one focus query plus one cache lookup instead of a full sweep.
+        """
+        now = time.monotonic()
+        expired = (self._scanned is None or self._scan_interval <= 0
+                   or now - self._scanned_at >= self._scan_interval)
+        if expired:
+            self._scanned = list_windows()
+            self._scanned_at = now
+        foreground = _foreground(gui)
+        return [_relabel(info, foreground) for info in self._scanned]
 
     def poll(self):
         import win32gui
-        windows = list_windows()
+        windows = self._scan(win32gui)
         title = self.config["title"]
         matches = [w for w in windows if (title.casefold() in w.title.casefold() if title else
                    any(key.casefold() in w.title.casefold() for key in self.config["title_keywords"]))]
@@ -144,6 +196,120 @@ class WindowTracker:
         return None
 
 
+class _GdiCapture:
+    """Screen capture via GDI BitBlt without CAPTUREBLT.
+
+    SRCCOPY alone does not composite layered windows, so the overlay never
+    lands in our own frames. That removes the need for
+    WDA_EXCLUDEFROMCAPTURE, which is a readable flag on a top-level window and
+    therefore an advantage only if nothing else already keeps us out.
+    """
+
+    SRCCOPY = 0x00CC0020
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        self._u32, self._g32 = u32, g32
+
+        u32.GetDC.argtypes = [wintypes.HWND]
+        u32.GetDC.restype = wintypes.HDC
+        u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        u32.ReleaseDC.restype = ctypes.c_int
+        g32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        g32.CreateCompatibleDC.restype = wintypes.HDC
+        g32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        g32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        g32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        g32.SelectObject.restype = wintypes.HGDIOBJ
+        g32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, wintypes.HDC, ctypes.c_int, ctypes.c_int,
+                               wintypes.DWORD]
+        g32.BitBlt.restype = wintypes.BOOL
+        g32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT,
+                                  wintypes.UINT, ctypes.c_void_p,
+                                  ctypes.c_void_p, wintypes.UINT]
+        g32.GetDIBits.restype = ctypes.c_int
+        g32.DeleteDC.argtypes = [wintypes.HDC]
+        g32.DeleteDC.restype = ctypes.c_int
+        g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        g32.DeleteObject.restype = ctypes.c_int
+
+        self._state = None      # (mem_dc, bitmap, w, h, buffer, bmi)
+
+        class _BMIH(ctypes.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
+                        ("biHeight", ctypes.c_long), ("biPlanes", wintypes.WORD),
+                        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", ctypes.c_long),
+                        ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wintypes.DWORD),
+                        ("biClrImportant", wintypes.DWORD)]
+        self._bmi_type = _BMIH
+
+    def _ensure(self, hdc, width, height):
+        ctypes = self._ctypes
+        state = self._state
+        if state is not None and state[2] == width and state[3] == height:
+            return state
+        self._release_state()
+        mem_dc = self._g32.CreateCompatibleDC(hdc)
+        bitmap = self._g32.CreateCompatibleBitmap(hdc, width, height)
+        if not mem_dc or not bitmap:
+            if mem_dc:
+                self._g32.DeleteDC(mem_dc)
+            if bitmap:
+                self._g32.DeleteObject(bitmap)
+            raise OSError("CreateCompatibleDC/CreateCompatibleBitmap failed")
+        buffer = ctypes.create_string_buffer(width * height * 4)
+        bmi = self._bmi_type()
+        bmi.biSize = ctypes.sizeof(self._bmi_type)
+        bmi.biWidth = width
+        bmi.biHeight = -height        # negative: top-down rows, no flip
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0         # BI_RGB
+        self._state = (mem_dc, bitmap, width, height, buffer, bmi)
+        return self._state
+
+    def _release_state(self):
+        state, self._state = self._state, None
+        if state is None:
+            return
+        mem_dc, bitmap = state[0], state[1]
+        if mem_dc:
+            self._g32.DeleteDC(mem_dc)
+        if bitmap:
+            self._g32.DeleteObject(bitmap)
+
+    def grab(self, rect):
+        hdc = self._u32.GetDC(None)
+        if not hdc:
+            raise OSError("GetDC(None) failed")
+        try:
+            mem_dc, bitmap, width, height, buffer, bmi = self._ensure(hdc, rect.w, rect.h)
+            previous = self._g32.SelectObject(mem_dc, bitmap)
+            try:
+                if not self._g32.BitBlt(mem_dc, 0, 0, width, height, hdc,
+                                        rect.x, rect.y, self.SRCCOPY):
+                    raise OSError("BitBlt failed")
+            finally:
+                self._g32.SelectObject(mem_dc, previous)
+            if self._g32.GetDIBits(mem_dc, bitmap, 0, height, buffer,
+                                   self._ctypes.byref(bmi), 0) <= 0:
+                raise OSError("GetDIBits failed")
+        finally:
+            self._u32.ReleaseDC(None, hdc)
+        bgra = np.frombuffer(buffer, dtype=np.uint8).reshape(height, width, 4)
+        return np.ascontiguousarray(bgra[:, :, :3])
+
+    def close(self):
+        self._release_state()
+
+
 class ScreenCapturer:
     def __init__(self, backend="auto"):
         self.requested = backend
@@ -153,6 +319,9 @@ class ScreenCapturer:
         self._display = None
         self._dx_failed = backend == "mss"
         self._none_since = None
+        self._gdi = None
+        # GDI is opt-in: "auto" keeps its documented DXGI-then-MSS order.
+        self._gdi_failed = backend != "gdi" or sys.platform != "win32"
 
     def _initialize_dx(self, rect):
         if self._dx_failed:
@@ -186,9 +355,29 @@ class ScreenCapturer:
             log.warning("DXGI unavailable; falling back to MSS", exc_info=True)
             self._dx_failed = True
 
+    def _initialize_gdi(self):
+        try:
+            self._gdi = _GdiCapture()
+        except Exception:
+            log.warning("GDI capture unavailable; falling back to MSS", exc_info=True)
+            self._gdi = None
+            self._gdi_failed = True
+
     def grab(self, rect):
         if rect.w <= 0 or rect.h <= 0:
             return None
+        if self._gdi is None and not self._gdi_failed:
+            self._initialize_gdi()
+        if self._gdi is not None:
+            try:
+                frame = self._gdi.grab(rect)
+                self.backend = "gdi"
+                return frame
+            except Exception:
+                log.warning("GDI capture failed; falling back to MSS", exc_info=True)
+                self._gdi.close()
+                self._gdi = None
+                self._gdi_failed = True
         if self._dx and not (self._display[0] <= rect.x and self._display[1] <= rect.y and
                              rect.right <= self._display[2] and rect.bottom <= self._display[3]):
             self._release_dx()
@@ -224,6 +413,9 @@ class ScreenCapturer:
 
     def close(self):
         self._release_dx()
+        if self._gdi is not None:
+            self._gdi.close()
+            self._gdi = None
         if self._mss:
             self._mss.close()
             self._mss = None

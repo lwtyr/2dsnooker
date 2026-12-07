@@ -8,7 +8,8 @@ import yaml
 DEFAULT_CONFIG = {
     "window": {"title_keywords": ["斯诺克", "桌球"], "title": None,
                "target_fps": 45, "capture_backend": "auto", "require_foreground": True,
-               "hide_when_moving": True, "max_frame_age_ms": 200},
+               "hide_when_moving": True, "max_frame_age_ms": 200,
+               "window_scan_interval_ms": 0, "exclude_overlay_from_capture": True},
     "vision": {"ball_radius_px": 11.5, "reference_table_width_px": 1000,
                "auto_scale_radius": True, "table_rect": None,
                "table_margin_px": [2, 2, 2, 2], "table_min_area_ratio": 0.15,
@@ -53,6 +54,7 @@ def validate_config(config):
     for name, value, low, high in [
         ("target_fps", w["target_fps"], 1, 240),
         ("max_frame_age_ms", w["max_frame_age_ms"], 20, 5000),
+        ("window_scan_interval_ms", w["window_scan_interval_ms"], 0, 5000),
         ("ball_radius_px", v["ball_radius_px"], 2, 200),
         ("reference_table_width_px", v["reference_table_width_px"], 50, 16000),
         ("table_min_area_ratio", v["table_min_area_ratio"], .01, 1),
@@ -81,9 +83,10 @@ def validate_config(config):
         raise ValueError("title_keywords must contain nonempty strings")
     if w["title"] is not None and (not isinstance(w["title"], str) or not w["title"].strip()):
         raise ValueError("title must be a nonempty string or null")
-    if w["capture_backend"] not in ("auto", "dxcam", "mss"):
-        raise ValueError("capture_backend must be auto, dxcam or mss")
-    for group, names in [(w, ("require_foreground", "hide_when_moving")),
+    if w["capture_backend"] not in ("auto", "dxcam", "mss", "gdi"):
+        raise ValueError("capture_backend must be auto, dxcam, mss or gdi")
+    for group, names in [(w, ("require_foreground", "hide_when_moving",
+                              "exclude_overlay_from_capture")),
                          (v, ("auto_scale_radius",)), (o, ("show_debug_info", "show_hud"))]:
         for name in names:
             if not isinstance(group[name], bool):

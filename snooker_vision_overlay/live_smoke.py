@@ -13,7 +13,7 @@ from .dpi import initialize_dpi
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--seconds", type=float, default=8)
-    p.add_argument("--backend", choices=("mss", "auto", "dxcam"), default="mss")
+    p.add_argument("--backend", choices=("gdi", "mss", "auto", "dxcam"), default="gdi")
     p.add_argument("--output", type=Path, default=Path("out/overlay/live_smoke.json"))
     args = p.parse_args()
     initialize_dpi()
@@ -23,7 +23,7 @@ def main():
     from .overlay import OverlayWindow
     from .worker import LatestState, VisionWorker
     config = load_config(Path(__file__).with_name("examples") / "sample.yaml")
-    config["window"]["title"] = "Snooker Vision Synthetic Target"
+    config["window"]["title"] = "Synthetic Target"
     config["window"]["require_foreground"] = False
     config["window"]["capture_backend"] = args.backend
     app = QApplication([])

@@ -59,13 +59,14 @@ def run_gui(config, args):
     from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
     from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon
     from .status import StatusWindow
+    from .hotkeys import HotkeyPoller
     from .models import Ball, BallColor, FrameState, Rect, TableGeometry, VisionResult
     from .overlay import OverlayWindow
     from .physics import solve
     from .worker import LatestState, VisionWorker
 
     app = QApplication(sys.argv[:1])
-    app.setApplicationName("Snooker Vision Overlay")
+    app.setApplicationName("Table Study")
     app.setQuitOnLastWindowClosed(False)
     instance_lock = None
     if not args.demo:
@@ -74,14 +75,15 @@ def run_gui(config, args):
         instance_lock = QLockFile(str(Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.TempLocation)) /
                                       f"snooker-overlay-{identity}.lock"))
         if not instance_lock.tryLock(100):
-            QMessageBox.information(None, "辅助已在运行", "请勿重复启动。可在系统托盘打开“运行状态”，或按 Ctrl+Shift+Q 退出后重新启动。")
+            QMessageBox.information(None, "已在运行", "请勿重复启动。可在系统托盘打开“运行状态”，或按 Ctrl+Shift+Q 退出后重新启动。")
             return 0
     overlay = OverlayWindow(config)
     mailbox = LatestState()
     worker = None if args.demo else VisionWorker(config, mailbox)
     status_window = None if args.demo else StatusWindow(config)
-    if status_window:
-        status_window.show()
+    # Deliberately not shown at startup: a resident window is a plain-text
+    # fingerprint of what this program is. State lives in the tray tooltip; the
+    # panel opens on demand (tray double-click, menu, or a failure notice).
     enabled = True
 
     class Controls(QObject):
@@ -92,7 +94,7 @@ def run_gui(config, args):
     pixmap = QPixmap(32, 32)
     pixmap.fill(QColor("#16895a"))
     tray.setIcon(QIcon(pixmap))
-    tray.setToolTip("Snooker Vision | F8 toggle | Ctrl+Shift+Q quit")
+    tray.setToolTip("Table Study | F8 toggle | Ctrl+Shift+Q quit")
     menu = QMenu()
     for label, command in [("运行状态", "status"), ("指定窗口标题", "target"),
                            ("显示/隐藏 (F8)", "toggle"), ("重新校准 (F9)", "reset"),
@@ -140,12 +142,10 @@ def run_gui(config, args):
         status_window.command.connect(handle)
     tray.activated.connect(lambda reason: handle("status") if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None)
 
-    from pynput.keyboard import GlobalHotKeys
-    listener = GlobalHotKeys({"<f8>": lambda: controls.command.emit("toggle"),
-                              "<f9>": lambda: controls.command.emit("reset"),
-                              "<f10>": lambda: controls.command.emit("mode"),
-                              "<f11>": lambda: controls.command.emit("debug"),
-                              "<ctrl>+<shift>+q": lambda: controls.command.emit("quit")})
+    # Polling key state instead of installing a keyboard hook: a WH_KEYBOARD_LL
+    # hook is system-wide and resident, which reads as a keylogger to any
+    # process inspecting its own input path. See hotkeys.py.
+    listener = HotkeyPoller(controls.command.emit)
     listener.start()
     timer = QTimer()
     demo_rect = None
@@ -171,6 +171,11 @@ def run_gui(config, args):
             overlay.debug = True
         else:
             state = mailbox.read()
+            if state.backend == "mss":
+                # MSS composites layered windows into its frames, so a deferred
+                # exclusion must be armed now or the overlay feeds back into
+                # detection. GDI BitBlt (SRCCOPY) never needs this.
+                overlay.enable_capture_exclusion()
             # Recheck on the GUI tick as well as after analysis.
             import win32gui
             if state.active:
@@ -195,7 +200,7 @@ def run_gui(config, args):
                     state = refresh_mouse_aim(config, state, win32api.GetCursorPos())
             status_window.update_state(state, enabled, overlay.capture_excluded)
         overlay.present(state, enabled, allow_unexcluded=args.demo)
-        tray.setToolTip(f"Snooker Vision | {state.status[:80]} | {state.fps:.0f} FPS")
+        tray.setToolTip(f"Table Study | {state.status[:80]} | {state.fps:.0f} FPS")
     timer.timeout.connect(refresh)
     timer.start(16)
     if args.seconds > 0:
@@ -203,7 +208,7 @@ def run_gui(config, args):
     if worker:
         if not overlay.capture_excluded:
             logging.error("Live overlay cannot be shown: capture exclusion check failed")
-            tray.showMessage("Snooker Vision", "Capture exclusion unavailable; overlay disabled. See log.")
+            tray.showMessage("Table Study", "Capture exclusion unavailable; overlay disabled. See log.")
         worker.start()
     logging.info("Started. F8 show/hide, F9 reset, F10 aim mode, F11 debug, Ctrl+Shift+Q exit.")
     try:

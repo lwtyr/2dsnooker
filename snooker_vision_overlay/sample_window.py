@@ -8,7 +8,7 @@ from .dpi import initialize_dpi
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, default=15)
-    parser.add_argument("--title", default="Snooker Vision Synthetic Target")
+    parser.add_argument("--title", default="Synthetic Target")
     args = parser.parse_args()
     initialize_dpi()
     from PySide6.QtCore import QTimer, Qt

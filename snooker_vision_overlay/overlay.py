@@ -16,9 +16,14 @@ class OverlayWindow(QWidget):
         self.config = config["overlay"]
         self.max_age = config["window"]["max_frame_age_ms"] / 1000
         self.state = None
+        self._placed = None
         self.capture_excluded = False
+        self._exclusion_pending = False
+        # Monotonic paint counter: lets smoke tests prove the layer actually
+        # drew something, so a zero capture diff cannot be mistaken for success.
+        self.paints = 0
         self.debug = self.config["show_debug_info"]
-        self.setWindowTitle("Snooker Vision Overlay")
+        self.setWindowTitle("Table Study Layer")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint |
                             Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput |
                             Qt.WindowType.WindowDoesNotAcceptFocus)
@@ -36,6 +41,23 @@ class OverlayWindow(QWidget):
         win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE,
                               style | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT |
                               win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOOLWINDOW)
+        if not self.config.get("exclude_overlay_from_capture", True):
+            # WDA_EXCLUDEFROMCAPTURE is a queryable window flag: any process that
+            # enumerates top-level windows can read it and see a deliberate
+            # "do not record me" surface. Keep it off while the capture backend
+            # already excludes layered windows; arm it on demand if we fall back
+            # to a backend that does not (MSS composites layered windows).
+            self.capture_excluded = True
+            self._exclusion_pending = True
+            log.info("Overlay capture exclusion deferred to the capture backend")
+            return
+        self.capture_excluded = self._apply_capture_exclusion()
+        if not self.capture_excluded:
+            log.error("Windows capture exclusion unavailable; live overlay disabled to prevent visual feedback")
+
+    def _apply_capture_exclusion(self):
+        import ctypes
+        hwnd = int(self.winId())
         user32 = ctypes.windll.user32
         user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         user32.SetWindowDisplayAffinity.restype = ctypes.c_bool
@@ -44,9 +66,19 @@ class OverlayWindow(QWidget):
         affinity = ctypes.c_uint()
         success = user32.SetWindowDisplayAffinity(hwnd, 0x11)
         verified = user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity))
-        self.capture_excluded = bool(success and verified and affinity.value == 0x11)
-        if not self.capture_excluded:
-            log.error("Windows capture exclusion unavailable; live overlay disabled to prevent visual feedback")
+        return bool(success and verified and affinity.value == 0x11)
+
+    def enable_capture_exclusion(self):
+        """Apply WDA_EXCLUDEFROMCAPTURE now that the capture backend needs it."""
+        if not self._exclusion_pending:
+            return self.capture_excluded
+        self._exclusion_pending = False
+        self.capture_excluded = self._apply_capture_exclusion()
+        if self.capture_excluded:
+            log.info("Capture exclusion enabled for a compositing capture backend")
+        else:
+            log.error("Capture exclusion unavailable after backend fallback; overlay disabled")
+        return self.capture_excluded
 
     def present(self, state, enabled=True, *, allow_unexcluded=False):
         self.state = state
@@ -55,6 +87,7 @@ class OverlayWindow(QWidget):
                  (self.capture_excluded or allow_unexcluded))
         if not valid:
             self.hide()
+            self._placed = None
             return
         import win32con
         import win32gui
@@ -62,16 +95,22 @@ class OverlayWindow(QWidget):
         # Native SetWindowPos consumes physical pixels, including negative monitor origins.
         # Let Qt create/show its geometry before applying native physical bounds.
         # Calling show() afterwards can restore Qt's initial 640x480 logical size.
-        self.show()
-        win32gui.SetWindowPos(int(self.winId()), win32con.HWND_TOPMOST,
-                              rect.x, rect.y, rect.w, rect.h,
-                              win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
+        if not self.isVisible():
+            self.show()
+            self._placed = None
+        target = (rect.x, rect.y, rect.w, rect.h)
+        if self._placed != target:
+            win32gui.SetWindowPos(int(self.winId()), win32con.HWND_TOPMOST,
+                                  rect.x, rect.y, rect.w, rect.h,
+                                  win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
+            self._placed = target
         self.update()
 
     def paintEvent(self, event):
         state = self.state
         if not state or not state.active or time.perf_counter() - state.captured_at > self.max_age:
             return
+        self.paints += 1
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.scale(1 / self.devicePixelRatioF(), 1 / self.devicePixelRatioF())

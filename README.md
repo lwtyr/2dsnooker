@@ -65,6 +65,48 @@ tests/                     47 项单元测试（geom/table/rules/planner/vision�
 docs/                      演示标注图
 ```
 
+实时链路（`snooker_vision_overlay/`，PySide6 + `python -m snooker_vision_overlay`）：
+
+```
+__main__.py      入口：托盘、热键派发、GUI 定时器、帧有效性复核
+hotkeys.py       GetAsyncKeyState 边沿轮询（不装键盘钩子、不合成输入）
+capture.py       WindowTracker（枚举缓存）+ ScreenCapturer（GDI / DXGI / MSS）
+worker.py        采集与识别工作线程，单槽最新帧
+overlay.py       分层悬浮层；抓屏排除按需启用
+status.py        运行状态面板（默认不常驻显示）
+config.py        DEFAULT_CONFIG / 校验 / 原子保存
+config.yaml      实盘参数
+tests/           131 项单元测试
+```
+
+---
+
+## 运行时特征（容易被外部观察到的点）
+
+本项目仍然是纯视觉：不读进程内存、不注入、不 Hook 图形/输入 API、不合成键鼠。
+但"不读内存"不等于"不可观察"，实时链路刻意把下面这些点压到最低：
+
+| 特征 | 处理方式 | 配置 |
+| --- | --- | --- |
+| 全局键盘钩子 | 不装。热键用 `GetAsyncKeyState` 边沿轮询（`hotkeys.py`），进程只做按键状态查询 | — |
+| 悬浮层抓屏排除 | 默认**不调用** `SetWindowDisplayAffinity`。GDI `BitBlt` 只带 `SRCCOPY`，分层窗口天然不进画面；只有回退到 MSS（合成分层窗口）时才按需启用 | `exclude_overlay_from_capture` |
+| 抓屏后端 | 默认 `gdi`：`GetDC(None)` + 内存 DC，无 `CAPTUREBLT`、不占用 DXGI 桌面复制 | `capture_backend` |
+| 窗口枚举 | 默认每 500 ms 枚举一次并缓存，逐帧只做一次前台查询与重标注 | `window_scan_interval_ms` |
+| 悬浮层定位 | 只在几何变化时 `SetWindowPos`，不再逐帧重定位 | — |
+| 窗口/应用名 | 悬浮层与状态面板用中性标题，运行状态面板默认不常驻 | — |
+
+抓屏后端选择：
+
+- `gdi`（默认）：GDI `BitBlt`，不带 `CAPTUREBLT`，不触发 DXGI 桌面复制独占
+- `auto`：先 DXGI，不可用则 MSS（旧行为）
+- `dxcam` / `mss`：强制指定
+
+`GetDC(None)` 是屏幕 DC，不针对任何窗口，因此全链路不建立游戏窗口的 DC/句柄关联；
+窗口句柄只用于查询客户区矩形与前台状态，从不用来 `GetDC` 或读进程内存。
+
+仍需注意：以上只降低"被识别为外挂程序"的把握，**不改变对局本身的行为特征**
+（进球角度误差、出杆节奏、走位精度）。服务端行为模型与本程序用哪个后端无关。
+
 ---
 
 ## 关键做法（与参考项目的实现差异点）

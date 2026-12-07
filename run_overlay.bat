@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Snooker Vision Overlay
+title Table Study
 
 if not exist ".venv\Scripts\python.exe" (
   echo [ERROR] Python environment not found.
@@ -10,7 +10,7 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 
-".venv\Scripts\python.exe" -c "import PySide6.QtWidgets, cv2, numpy, win32gui, pythoncom, pynput, yaml, mss" >nul 2>&1
+".venv\Scripts\python.exe" -c "import PySide6.QtWidgets, cv2, numpy, win32gui, pythoncom, yaml, mss" >nul 2>&1
 if errorlevel 1 (
   echo [ERROR] Required dependencies are missing.
   echo Run setup_overlay.bat to install them.
@@ -18,7 +18,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo Snooker Vision Overlay
+echo Table Study
 echo Keep the game window in front to show aiming lines.
 echo F8: Show/Hide  F9: Recalibrate  F10: Aim mode  F11: Debug
 echo Ctrl+Shift+Q: Exit  ^|  Right-click the tray icon for controls.

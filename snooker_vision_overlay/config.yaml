@@ -4,10 +4,16 @@ window:
   - 桌球
   title: null
   target_fps: 45
-  capture_backend: auto
+  capture_backend: gdi
   require_foreground: true
   hide_when_moving: true
   max_frame_age_ms: 200
+  # Re-enumerate windows at most this often; 0 = every frame (old behaviour).
+  window_scan_interval_ms: 500
+  # Mark the overlay WDA_EXCLUDEFROMCAPTURE so it never lands in our own frames.
+  # Costs one enumerable window flag; disable if the capture backend already
+  # excludes layered windows (GDI BitBlt without CAPTUREBLT does).
+  exclude_overlay_from_capture: false
 vision:
   ball_radius_px: 13.7
   reference_table_width_px: 1000

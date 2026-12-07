@@ -1,3 +1,7 @@
-"""Pure vision snooker aiming overlay. No game process access or input automation."""
+"""Pure vision snooker aiming overlay.
 
-__version__ = "1.0.1"
+No game process memory access, no injection, no graphics/input hooks, no synthetic
+input, and no keyboard hook: hotkeys are polled from key state.
+"""
+
+__version__ = "1.1.0"
