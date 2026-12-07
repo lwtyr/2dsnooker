@@ -96,13 +96,32 @@ def test_green_ball_within_felt_threshold(config, center):
     assert result.cue_ball is not None and result.aim_direction is not None
 
 
-def test_green_markings_do_not_create_a_ball(config):
+@pytest.mark.parametrize("saturation", [158, 202])
+@pytest.mark.parametrize("shaded", [False, True])
+def test_recover_green_ball_with_weak_or_partial_saturation_contrast(config, saturation, shaded):
+    config["vision"].update(felt_saturation_tolerance=25, felt_value_tolerance=65)
+    center = (237, 216)
+    image = scene([((62, saturation, 128), *center), ("white", 330, 180)])
+    if shaded:
+        yy, xx = np.ogrid[:image.shape[0], :image.shape[1]]
+        ball = (xx - center[0]) ** 2 + (yy - center[1]) ** 2 <= 12 ** 2
+        image[ball & (xx <= center[0] - 5)] = bgr((62, 180, 92))
+    result = VisionPipeline(config).process(image, cursor=(700, 260))
+    green = [ball for ball in result.balls if ball.color == BallColor.GREEN]
+    assert len(result.balls) == 2
+    assert len(green) == 1 and near(green[0], center)
+    assert result.cue_ball is not None and result.aim_direction is not None
+
+
+@pytest.mark.parametrize("saturation", [158, 180, 202])
+def test_green_markings_do_not_create_a_ball(config, saturation):
     config["vision"].update(felt_saturation_tolerance=25, felt_value_tolerance=65)
     image = scene([("white", 330, 180)])
-    green = bgr((62, 202, 128))
-    cv2.rectangle(image, (180, 265), (203, 288), green, -1)
+    green = bgr((62, saturation, 128))
+    cv2.rectangle(image, (180, 265), (197, 282), green, -1)
     cv2.line(image, (400, 280), (525, 280), green, 7)
     cv2.circle(image, (600, 240), 4, green, -1)
+    cv2.circle(image, (680, 300), 12, bgr((62, 180, 84)), -1)
     result = VisionPipeline(config).process(image)
     assert len(result.balls) == 1
     assert result.cue_ball is not None

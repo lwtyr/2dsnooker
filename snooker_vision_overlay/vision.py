@@ -492,45 +492,61 @@ class VisionPipeline:
             return None
         saturation = hsv[:, :, 1]
         kernel_size = 2 * math.ceil(1.25 * radius) + 1
-        contrast = cv2.morphologyEx(saturation, cv2.MORPH_TOPHAT,
-                                    np.ones((kernel_size, kernel_size), np.uint8))
-        _, seeds = cv2.threshold(contrast, 12, 255, cv2.THRESH_BINARY)
-        seeds = cv2.bitwise_and(seeds, self._mask(hsv, "green"))
-        contours, _ = cv2.findContours(seeds, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        kernel = np.ones((kernel_size, kernel_size), np.uint8)
+        green_mask = self._mask(hsv, "green")
+        axes = self._object_axes[::2]
         best = None
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if not .55 * math.pi * radius ** 2 <= area <= 1.35 * math.pi * radius ** 2:
-                continue
-            perimeter = cv2.arcLength(contour, True)
-            if 4 * math.pi * area < .79 * perimeter ** 2:
-                continue
-            (x, y), fitted_radius = cv2.minEnclosingCircle(contour)
-            if not .78 * radius <= fitted_radius <= 1.2 * radius:
-                continue
-            if area < .73 * math.pi * fitted_radius ** 2:
-                continue
-            center = (x + rect.x, y + rect.y)
-            if any(math.dist(center, ball.center) < radius * 1.35 for ball in balls):
-                continue
-            extent = math.ceil(radius * 1.6)
-            x0, y0 = max(0, int(x) - extent), max(0, int(y) - extent)
-            x1, y1 = min(rect.w, int(x) + extent + 1), min(rect.h, int(y) + extent + 1)
-            yy, xx = np.ogrid[y0:y1, x0:x1]
-            distance = np.hypot(xx - x, yy - y)
-            patch = hsv[y0:y1, x0:x1]
-            ring = (distance >= radius * 1.15) & (distance <= radius * 1.55)
-            felt = (self._mask(patch, "table_green") != 0) & ring
-            if not ring.any() or felt.sum() < .7 * ring.sum():
-                continue
-            core = distance <= radius * .6
-            gap = float(np.median(patch[:, :, 1][core])) - float(np.median(patch[:, :, 1][felt]))
-            if gap < 13:
-                continue
-            confidence = min(.9, .65 + gap / 200)
-            candidate = Ball(*center, radius, BallColor.GREEN, confidence)
-            if best is None or candidate.confidence > best.confidence:
-                best = candidate
+        # A sphere can be more or less saturated than the surrounding felt.
+        # Keep both polarities separate so their rims cannot join into a blob.
+        for operation, polarity in ((cv2.MORPH_TOPHAT, 1), (cv2.MORPH_BLACKHAT, -1)):
+            contrast = cv2.morphologyEx(saturation, operation, kernel)
+            _, seeds = cv2.threshold(contrast, 12, 255, cv2.THRESH_BINARY)
+            seeds = cv2.bitwise_and(seeds, green_mask)
+            contours, _ = cv2.findContours(seeds, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for contour in contours:
+                area = cv2.contourArea(contour)
+                if not .45 * math.pi * radius ** 2 <= area <= 1.35 * math.pi * radius ** 2:
+                    continue
+                (x, y), fitted_radius = cv2.minEnclosingCircle(contour)
+                if not .78 * radius <= fitted_radius <= 1.2 * radius:
+                    continue
+                center = (x + rect.x, y + rect.y)
+                if any(math.dist(center, ball.center) < radius * 1.35 for ball in balls):
+                    continue
+
+                # Verify the edge across several sectors. A shaded arc may fall
+                # below the contrast threshold, but a square or stripe has few
+                # directions with a boundary at the fitted radius.
+                inner = np.rint((x, y) + axes * (.88 * fitted_radius)).astype(int)
+                outer = np.rint((x, y) + axes * (1.12 * fitted_radius)).astype(int)
+                valid = ((inner >= 0) & (inner < (rect.w, rect.h)) &
+                         (outer >= 0) & (outer < (rect.w, rect.h))).all(axis=1)
+                ix, iy = inner[valid].T
+                ox, oy = outer[valid].T
+                support = np.zeros(len(axes), dtype=bool)
+                support[valid] = (seeds[iy, ix] != 0) & (seeds[oy, ox] == 0)
+                if support.mean() < .6 or np.count_nonzero(support.reshape(4, -1).sum(axis=1) >= 2) < 3:
+                    continue
+
+                extent = math.ceil(radius * 1.6)
+                x0, y0 = max(0, int(x) - extent), max(0, int(y) - extent)
+                x1, y1 = min(rect.w, int(x) + extent + 1), min(rect.h, int(y) + extent + 1)
+                yy, xx = np.ogrid[y0:y1, x0:x1]
+                distance = np.hypot(xx - x, yy - y)
+                patch = hsv[y0:y1, x0:x1]
+                ring = (distance >= radius * 1.15) & (distance <= radius * 1.55)
+                felt = (self._mask(patch, "table_green") != 0) & ring
+                if not ring.any() or felt.sum() < .7 * ring.sum():
+                    continue
+                core = distance <= radius * .6
+                values = patch[:, :, 1]
+                gap = polarity * (float(np.median(values[core])) - float(np.median(values[felt])))
+                if gap < 13:
+                    continue
+                confidence = min(.9, .65 + gap / 200)
+                candidate = Ball(*center, radius, BallColor.GREEN, confidence)
+                if best is None or candidate.confidence > best.confidence:
+                    best = candidate
         return best
 
     def _refine_object_centers(self, hsv, balls, rect, radius):
